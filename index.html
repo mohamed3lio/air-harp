@@ -75,9 +75,10 @@
   }
   button.cta:active{transform:scale(.98)}
   button.ghost{
-    margin-top:11px;width:100%;background:transparent;border:1px solid rgba(142,240,255,.28);
+    display:none;margin-top:11px;width:100%;background:transparent;border:1px solid rgba(142,240,255,.28);
     color:#9fd2e4;font-family:var(--ar);font-size:13px;padding:11px;border-radius:12px;cursor:pointer;
   }
+  button.ghost.available{display:block}
   .note{margin-top:16px;font-size:11.5px;color:#5f8fa4;line-height:1.7}
   .err{margin-top:14px;font-size:13px;color:#ffb0b0;line-height:1.8;display:none}
   .err.on{display:block}
@@ -127,7 +128,7 @@
     <ul class="steps">
       <li><b>1</b><span>اقرب إيديك من الكاميرا وخليها في الكادر.</span></li>
       <li><b>2</b><span>اعمل <i class="hl">pinch</i> بالإبهام والسبابة في الإيدين، افتحهم براحتك — الوتر بيتكوّن بين إيديك.</span></li>
-      <li><b>3</b><span>مرّر صباعك بسرعة على الوتر، هتلاقيه رنّ وطلع شرر ونوتة.</span></li>
+      <li><b>3</b><span>مرّر صباعك مرور عادي على الوتر، هتلاقيه رنّ وطلع شرر ونوتة.</span></li>
     </ul>
     <button class="cta" id="btn-start">شغّل الكاميرا وابدأ</button>
     <button class="ghost" id="btn-mouse">من غير كاميرا — جرّب بالسحب</button>
@@ -158,7 +159,7 @@ const CFG = {
   pluckCooldown: 90,    // ms بين ضربتين على نفس الوتر
   stringArmMs: 260,     // الوتر مبيتضربش في أول لحظة من تكوينه
   endGuardPx: 22,       // تجاهل الضرب قريب من طرف الوتر
-  tipSpeedMin: 240,     // px/s — أبطأ من كده مش ضربة
+  tipSpeedMin: 90,      // px/s — عدية عادية على الوتر كفاية للرنّة
   tipSpeedMax: 2400,
   baseFreq: 130.81,     // C3
   semis: [0,2,4,7,9,12,14,16,19,21,24,26,28],   // بنتاتونيك على ٢.٥ أوكتاف
@@ -386,7 +387,7 @@ const pxScale = ()=> Math.max(0.45, MIN/800);
 
 const app = {
   running:false, starting:false, camDenied:false,
-  video:null, audio:null, landmarker:null,
+  video:null, audio:null, landmarker:null, inputMode:"camera", fallbackAvailable:false,
   hands: [],
   strings: [],
   particles: [],
@@ -832,27 +833,27 @@ function updateHud(now, dt){
 
 /* ------------------------------- pointer ------------------------------- */
 const ptr = { down:false, start:null, prev:null, t:0 };
-function pointerModeOn(){ return !app.video; }
+function pointerModeOn(){ return app.running && app.inputMode === "pointer" && !app.video; }
 
 function ptrPos(e){
   const r = canvas.getBoundingClientRect();
   return { x: e.clientX - r.left, y: e.clientY - r.top };
 }
 canvas.addEventListener("pointerdown", (e)=>{
-  if (!app.running) return;
+  if (!pointerModeOn()) return;
   canvas.setPointerCapture?.(e.pointerId);
   const p = ptrPos(e);
   ptr.down = true; ptr.start = p; ptr.prev = p; ptr.t = nowMs();
 }, { passive:true });
 
 canvas.addEventListener("pointermove", (e)=>{
-  if (!app.running || !ptr.down) return;
+  if (!pointerModeOn() || !ptr.down) return;
   const p = ptrPos(e);
   const now = nowMs();
   const dt = Math.max(8, now - ptr.t);
   const speed = (dist2(ptr.prev, p)/dt*1000) / pxScale();
   ptr.t = now;
-  if (speed > 160){
+  if (speed >= CFG.tipSpeedMin){
     for (const s of app.strings){
       const hit = segHit(ptr.prev, p, {x:s.ax,y:s.ay}, {x:s.bx,y:s.by});
       if (!hit) continue;
@@ -864,7 +865,7 @@ canvas.addEventListener("pointermove", (e)=>{
 }, { passive:true });
 
 function ptrEnd(e){
-  if (!app.running || !ptr.down) return;
+  if (!pointerModeOn() || !ptr.down) return;
   ptr.down = false;
   const p = ptrPos(e);
   if (dist2(ptr.start, p) > CFG.minStringPx * pxScale()) addString(ptr.start, p, "(pointer)");
@@ -1042,7 +1043,11 @@ const errEl   = document.getElementById("err");
 const hintEl  = document.getElementById("hint");
 
 function setBoot(msg){ if (bootEl) bootEl.textContent = msg; }
-function showErr(msg){ errEl.textContent = msg; errEl.classList.add("on"); }
+function showErr(msg){
+  const btn = document.getElementById("btn-mouse");
+  if (btn) btn.classList.add("available");
+  errEl.textContent = msg; errEl.classList.add("on");
+}
 function showHint(msg, ms = 9000){
   hintEl.textContent = msg;
   hintEl.classList.add("on");
@@ -1062,9 +1067,11 @@ async function startWithCamera(){
   if (app.starting || app.running) return;
   app.starting = true;
   errEl.classList.remove("on");
+  app.fallbackAvailable = false;
+  document.getElementById("btn-mouse").classList.remove("available");
   try {
     setBoot("audio engine…");
-    app.audio = new HarpAudio();
+    if (!app.audio) app.audio = new HarpAudio();
     app.audio.resume();
 
     if (SIM){
@@ -1081,10 +1088,18 @@ async function startWithCamera(){
     setBoot("loading hand model (≈11 MB, once)…");
     app.landmarker = await createLandmarker();
     app.trackingOk = true;
+    app.inputMode = "camera";
     setBoot("ready");
     log("camera + model ready");
   } catch (err){
     app.starting = false;
+    if (app.video){
+      for (const track of app.video.srcObject?.getTracks?.() || []) track.stop();
+      app.video.pause(); app.video.srcObject = null; app.video = null;
+    }
+    app.landmarker?.close?.(); app.landmarker = null; app.trackingOk = false;
+    app.inputMode = "camera";
+    app.fallbackAvailable = true;
     const m = (err && err.message) ? err.message : String(err);
     log("start error: " + m);
     if (/permission|denied|NotAllowed|NotFound|Devices/i.test(m)){
@@ -1099,16 +1114,17 @@ async function startWithCamera(){
 }
 
 function startPointerMode(){
-  if (app.starting || app.running) return;
+  if (app.starting || app.running || !app.fallbackAvailable) return;
   app.starting = true;
   errEl.classList.remove("on");
   try {
-    app.audio = new HarpAudio();
+    if (!app.audio) app.audio = new HarpAudio();
     app.audio.resume();
   } catch(e){}
+  app.inputMode = "pointer";
   app.starting = false;
   reveal();
-  showHint("اسحب بالماوس أو الصباع: من نقطة لنقطة = وتر · مرّر بسرعة على الوتر = رنّة", 11000);
+  showHint("اسحب بالماوس أو الصباع: من نقطة لنقطة = وتر · عدّي مرور عادي على الوتر = رنّة", 11000);
 }
 
 document.getElementById("btn-start").addEventListener("click", startWithCamera);
