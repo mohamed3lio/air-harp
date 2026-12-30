@@ -16,6 +16,9 @@
   html,body{margin:0;height:100%;background:#04060a;overflow:hidden;overscroll-behavior:none}
   body{font-family:var(--ar);color:#eaf6ff;touch-action:none}
   #stage{position:fixed;inset:0;width:100%;height:100%;display:block}
+  /* طبقة الجلو (أوتار/شرر/نوتات) على canvas منفصل بدقة أقل —
+     الشغل التقيل بيحصل على بكسل أقل بكتير والبصمة البصرية زي ما هي */
+  #fx{position:fixed;inset:0;width:100%;height:100%;display:block;pointer-events:none;mix-blend-mode:screen}
   #vignette{position:fixed;inset:0;pointer-events:none;
     background:radial-gradient(120% 90% at 50% 45%, rgba(0,0,0,0) 45%, rgba(2,4,8,.72) 100%);
     mix-blend-mode:multiply}
@@ -100,6 +103,7 @@
 </head>
 <body>
 <canvas id="stage"></canvas>
+<canvas id="fx"></canvas>
 <div id="vignette"></div>
 <div id="scan"></div>
 
@@ -152,6 +156,7 @@ const QS   = new URLSearchParams(location.search);
 const SIM  = QS.has("sim");          // وضع تجريبي بإيد مزيفة (للاختبار الآلي بس)
 
 const CFG = {
+  camW: 640, camH: 480, // دقة الكاميرا المطلوبة — التراكينج مش محتاج أكتر
   pinchOn: 0.42,        // نسبة المسافة/حجم اليد لبداية الـ pinch
   pinchOff: 0.62,       // للخروج من الـ pinch
   minStringPx: 46,      // أقصر وتر مقبول
@@ -166,6 +171,18 @@ const CFG = {
   colors: ["#ffffff","#ffd479","#ff8fd0","#c39bff","#8ef0ff","#a9ffe6"],
   showSkeleton: true,
 };
+
+/* ------------------------------ جودة -------------------------------- */
+/* مستويات بتتغيّر لوحدها: لو الـ fps الحقيقي وقع تحت 26 ننزّل مستوى،
+   ولو فضل فوق 52 لمدة ٣ ثواني نرفعه. كل مستوى بيحدد دقة الرسم
+   وحجم طبقة الجلو وعدد الجزيئات وفاصل التراكينج. */
+const QUALITY = [
+  { name:"high", dpr:2.0,  fx:0.70, particles:150, burst:40, detGap:0,  seg:22 },
+  { name:"mid",  dpr:1.5,  fx:0.55, particles:100, burst:26, detGap:8,  seg:18 },
+  { name:"low",  dpr:1.25, fx:0.45, particles:64,  burst:16, detGap:16, seg:14 },
+];
+let qIdx = 0;
+const Q = ()=> QUALITY[qIdx];
 
 const HAND_CONNECTIONS = [
   [0,1],[1,2],[2,3],[3,4],
@@ -365,10 +382,14 @@ class HarpAudio {
 /* -------------------------------- canvas ------------------------------- */
 const canvas = document.getElementById("stage");
 const ctx2d  = canvas.getContext("2d", { alpha:false });
-let W = 1, H = 1, DPR = 1, MIN = 1;
+const fxCanvas = document.getElementById("fx");
+const fx = fxCanvas.getContext("2d");
+let W = 1, H = 1, DPR = 1, MIN = 1, FXS = 0.7;
 
 function resize(){
-  DPR = Math.min(window.devicePixelRatio || 1, 2);
+  const q = Q();
+  DPR = Math.min(window.devicePixelRatio || 1, q.dpr);
+  FXS = q.fx;
   W = Math.floor(window.innerWidth);
   H = Math.floor(window.innerHeight);
   MIN = Math.min(W, H);
@@ -377,6 +398,14 @@ function resize(){
   canvas.style.width = W+"px";
   canvas.style.height = H+"px";
   ctx2d.setTransform(DPR,0,0,DPR,0,0);
+
+  /* طبقة الجلو بنفس مقاس الشاشة في الـ CSS بس بباكينج ستور أصغر */
+  fxCanvas.width  = Math.max(1, Math.floor(W*DPR*FXS));
+  fxCanvas.height = Math.max(1, Math.floor(H*DPR*FXS));
+  fxCanvas.style.width = W+"px";
+  fxCanvas.style.height = H+"px";
+  fx.setTransform(DPR*FXS,0,0,DPR*FXS,0,0);
+
   if (app.video) refreshFrameSize(app.video);
   onResizeStrings();
 }
@@ -407,6 +436,10 @@ const app = {
   hudNote: "--",
   handCount: 0,
   pointCount: 0,
+  fpsN: 0, fpsT0: 0,          // عدّاد الفريمات للـ fps الحقيقي
+  qAt: 0, qGood: 0,           // توقيتات تغيير الجودة
+  delegate: "-", detMs: 0, detCount: 0, detErrors: 0, switching: false, detHist: [],
+  runStart: 0,
 };
 
 const view = { dx:0, dy:0, dw:1, dh:1, vw:1280, vh:720 };
@@ -491,7 +524,9 @@ function addString(a, b, tag){
 }
 
 function spawnBurst(hit, color, power){
-  const n = 18 + Math.round(power*22);
+  const q = Q();
+  const room = Math.max(0, q.particles - app.particles.length);
+  const n = Math.min(18 + Math.round(power*22), q.burst, room);
   for (let i=0;i<n;i++){
     const ang = Math.random()*Math.PI*2;
     const sp  = (60 + Math.random()*460) * (0.5 + power);
@@ -604,30 +639,106 @@ function checkPlucks(hand, now){
 }
 
 /* ------------------------------ tracking ------------------------------- */
-async function createLandmarker(){
-  const { FilesetResolver, HandLandmarker } = await import(CDN + "/vision_bundle.mjs");
-  const fileset = await FilesetResolver.forVisionTasks(CDN + "/wasm");
-  const opts = (delegate)=>({
+let MP = null;
+async function loadVision(){
+  if (MP) return MP;
+  const mod = await import(CDN + "/vision_bundle.mjs");
+  const fileset = await mod.FilesetResolver.forVisionTasks(CDN + "/wasm");
+  MP = { HandLandmarker: mod.HandLandmarker, fileset };
+  return MP;
+}
+function lmOpts(delegate){
+  return {
     baseOptions: { modelAssetPath: MODEL, delegate },
     runningMode: "VIDEO",
     numHands: 2,
     minHandDetectionConfidence: 0.45,
     minHandPresenceConfidence: 0.45,
     minTrackingConfidence: 0.45,
-  });
+  };
+}
+async function makeLandmarker(delegate){
+  const { HandLandmarker, fileset } = await loadVision();
+  return await HandLandmarker.createFromOptions(fileset, lmOpts(delegate));
+}
+/* التراكينج بيبدأ على GPU لو إنشاؤه نجح، وأول كام detect حقيقية هي الاختبار:
+   لو رمى error أو طلع بطيء بشكل غير طبيعي بنحوّل على CPU مرة واحدة. */
+async function createLandmarker(){
   try {
-    return await HandLandmarker.createFromOptions(fileset, opts("GPU"));
+    const lm = await makeLandmarker("GPU");
+    app.delegate = "GPU";
+    log("delegate GPU");
+    return lm;
   } catch (e){
     log("gpu delegate failed, cpu");
-    return await HandLandmarker.createFromOptions(fileset, opts("CPU"));
   }
+  const lm = await makeLandmarker("CPU");
+  app.delegate = "CPU";
+  log("delegate CPU");
+  return lm;
+}
+/* بنختبر سرعة الـ delegate مرة واحدة عند البداية على فريم حقيقي من الكاميرا:
+   GPU بينجح في الإنشاء وبعدين يطلع بطيء جدًا أو يرمي على أول فريم —
+   كده بنلحقها قبل ما نعرض الصفحة بدل ما المستخدم يشوف 1fps. */
+async function pickDelegate(v){
+  if (!app.landmarker) return;
+  try {
+    const t0 = performance.now();
+    app.landmarker.detectForVideo(v, detTs(t0));
+    app.detMs = performance.now() - t0;
+    if (app.delegate === "GPU" && app.detMs > 120){
+      log(`gpu slow ${Math.round(app.detMs)}ms → cpu`);
+      await switchToCPU();
+      const t1 = performance.now();
+      app.landmarker.detectForVideo(v, detTs(t1));
+      app.detMs = performance.now() - t1;
+    }
+  } catch(e){
+    log("first detect failed → cpu");
+    try { await switchToCPU(); } catch(_){}
+  }
+  log(`track ${app.delegate} · ${Math.round(app.detMs)}ms`);
+}
+
+/* لو الـ GPU وقع في نص الجلسة بنرجع لـ CPU من غير ما نوقف الصفحة */
+async function rebuildLandmarker(){
+  try {
+    const lm = await makeLandmarker(app.delegate === "GPU" ? "GPU" : "CPU");
+    const old = app.landmarker;
+    app.landmarker = lm; app.detErrors = 0; lastVideoTime = -1;
+    try { old && old.close(); } catch(e){}
+    log("landmarker rebuilt");
+  } catch(e){ log("rebuild failed"); }
+  app.switching = false;
+}
+
+async function switchToCPU(){
+  if (app.delegate === "CPU") return;
+  try {
+    const lm = await makeLandmarker("CPU");
+    const old = app.landmarker;
+    app.landmarker = lm; app.delegate = "CPU"; app.detErrors = 0; lastVideoTime = -1;
+    try { old && old.close(); } catch(e){}
+    log("switched to CPU");
+  } catch(e){ log("cpu switch failed"); }
+  app.switching = false;
 }
 
 async function startCamera(){
   const stream = await navigator.mediaDevices.getUserMedia({
-    video: { facingMode: "user", width:{ideal:1280}, height:{ideal:720}, frameRate:{ideal:30,max:60} },
+    video: { facingMode: "user", width:{ideal:CFG.camW}, height:{ideal:CFG.camH}, frameRate:{ideal:30,max:30} },
     audio: false,
   });
+  /* لو الجهاز رجّع دقة أعلى من المطلوب، بننزّلها على نفس الـ track */
+  try {
+    const tr = stream.getVideoTracks && stream.getVideoTracks()[0];
+    const st = tr && tr.getSettings ? tr.getSettings() : null;
+    if (tr && st && st.width > 720){
+      await tr.applyConstraints({ width:{ideal:CFG.camW}, height:{ideal:CFG.camH} });
+      const st2 = tr.getSettings ? tr.getSettings() : null;
+      log(`camera ${st.width}x${st.height} → ${st2 ? st2.width+"x"+st2.height : CFG.camW+"x"+CFG.camH}`);
+    }
+  } catch(e){}
   const v = document.createElement("video");
   v.playsInline = true; v.muted = true; v.autoplay = true;
   v.srcObject = stream;
@@ -673,7 +784,7 @@ function drawSkeleton(hand){
   // عضم
   ctx2d.strokeStyle = "rgba(150,235,255,.55)";
   ctx2d.shadowColor = "rgba(120,220,255,.9)";
-  ctx2d.shadowBlur = 12;
+  ctx2d.shadowBlur = 8;
   ctx2d.lineWidth = Math.max(1.6, MIN*0.0034);
   ctx2d.beginPath();
   for (const [a,b] of HAND_CONNECTIONS){
@@ -681,21 +792,20 @@ function drawSkeleton(hand){
     ctx2d.lineTo(pts[b].x, pts[b].y);
   }
   ctx2d.stroke();
+  ctx2d.shadowBlur = 0;
 
-  // نقط
-  ctx2d.shadowBlur = 9;
+  // نقط (سبرايت بدل دايرة بظل لكل نقطة)
+  const k = Math.max(1, MIN/700);
   for (let i=0;i<pts.length;i++){
-    const tip = TIPS.includes(i);
-    const r = (tip ? 3.1 : 1.9) * Math.max(1, MIN/700);
-    ctx2d.fillStyle = tip ? "rgba(230,255,255,.95)" : "rgba(150,225,255,.72)";
-    ctx2d.beginPath(); ctx2d.arc(pts[i].x, pts[i].y, r, 0, 6.2832); ctx2d.fill();
+    const tip = TIPS.indexOf(i) >= 0;
+    drawGlow(ctx2d, tip ? "#e6ffff" : "#96e1ff", pts[i].x, pts[i].y, (tip ? 5.6 : 3.7) * k, tip ? 0.95 : 0.8);
   }
 
   // دايرة حول نقطة الـ pinch لو بيقرص
   if (hand.pinching){
     const p = hand.pinchPoint;
+    ctx2d.globalAlpha = 0.9;
     ctx2d.strokeStyle = "rgba(255,212,121,.9)";
-    ctx2d.shadowColor = "rgba(255,212,121,.9)";
     ctx2d.lineWidth = 1.6;
     ctx2d.beginPath(); ctx2d.arc(p.x, p.y, 13 + Math.sin(nowMs()/160)*2, 0, 6.2832); ctx2d.stroke();
   }
@@ -710,77 +820,116 @@ function stringPath(s, t, amp, phase){
   };
 }
 
-function drawString(s){
-  const SEG = 24;
-  ctx2d.save();
-  ctx2d.globalCompositeOperation = "lighter";
-  ctx2d.lineCap = "round";
+/* سبرايت الجلو: بنرسم الجزيئات والنقط من صورة جاهزة بدل shadowBlur
+   لكل عنصر كل فريم — نفس الشكل بتكلفة أقل بكتير. */
+const SPR = new Map();
+function glowSprite(color){
+  let s = SPR.get(color);
+  if (s) return s;
+  const size = 48, r = size/2;
+  const c = document.createElement("canvas");
+  c.width = c.height = size;
+  const g = c.getContext("2d");
+  g.fillStyle = color;
+  g.beginPath(); g.arc(r, r, r, 0, 6.2832); g.fill();
+  const m = g.createRadialGradient(r, r, 0, r, r, r);
+  m.addColorStop(0, "rgba(0,0,0,1)");
+  m.addColorStop(0.30, "rgba(0,0,0,.62)");
+  m.addColorStop(0.62, "rgba(0,0,0,.16)");
+  m.addColorStop(1, "rgba(0,0,0,0)");
+  g.globalCompositeOperation = "destination-in";
+  g.fillStyle = m; g.fillRect(0, 0, size, size);
+  SPR.set(color, c);
+  return c;
+}
+function drawGlow(ctx, color, x, y, r, alpha){
+  if (r < 0.3 || alpha < 0.02) return;
+  ctx.globalAlpha = alpha;
+  ctx.drawImage(glowSprite(color), x - r, y - r, r*2, r*2);
+}
 
-  const build = ()=>{
-    ctx2d.beginPath();
-    for (let i=0;i<=SEG;i++){
-      const p = stringPath(s, i/SEG, s.amp, s.phase);
-      i ? ctx2d.lineTo(p.x,p.y) : ctx2d.moveTo(p.x,p.y);
-    }
+const segBuf = new Float32Array(2*40);
+function drawString(s){
+  const SEG = Q().seg;
+  const ctx = fx;
+  ctx.save();
+  ctx.globalCompositeOperation = "lighter";
+  ctx.lineCap = "round";
+
+  /* مسار الوتر بيتحسب مرة واحدة ويتعاد استخدامه في الـ3 خطوط */
+  const buf = (segBuf.length >= (SEG+1)*2) ? segBuf : new Float32Array((SEG+1)*2);
+  const amp = s.amp, sph = Math.sin(s.phase), nx = s.nx, ny = s.ny;
+  const ax = s.ax, ay = s.ay, dx = s.bx - s.ax, dy = s.by - s.ay;
+  for (let i=0;i<=SEG;i++){
+    const t = i/SEG;
+    const w = Math.sin(Math.PI*t) * sph * amp;
+    buf[i*2] = ax + dx*t + nx*w;
+    buf[i*2+1] = ay + dy*t + ny*w;
+  }
+  const trace = ()=>{
+    ctx.beginPath();
+    ctx.moveTo(buf[0], buf[1]);
+    for (let i=1;i<=SEG;i++) ctx.lineTo(buf[i*2], buf[i*2+1]);
   };
 
-  ctx2d.strokeStyle = s.color;
-  ctx2d.shadowColor = s.color;
+  ctx.strokeStyle = s.color;
+  ctx.shadowColor = s.color;
 
-  ctx2d.globalAlpha = 0.10; ctx2d.lineWidth = 13; ctx2d.shadowBlur = 26; build(); ctx2d.stroke();
-  ctx2d.globalAlpha = 0.30; ctx2d.lineWidth = 4.2; ctx2d.shadowBlur = 14; build(); ctx2d.stroke();
-  ctx2d.globalAlpha = 0.95; ctx2d.lineWidth = 1.35; ctx2d.shadowBlur = 6;
-  ctx2d.strokeStyle = "#ffffff"; build(); ctx2d.stroke();
+  /* هالة واحدة بس بظل، والباقي خطوط صافية */
+  ctx.globalAlpha = 0.16; ctx.lineWidth = 13; ctx.shadowBlur = 26; trace(); ctx.stroke();
+  ctx.shadowBlur = 0;
+  ctx.globalAlpha = 0.34; ctx.lineWidth = 3.6; trace(); ctx.stroke();
+  ctx.strokeStyle = "#ffffff";
+  ctx.globalAlpha = 0.95; ctx.lineWidth = 1.3; trace(); ctx.stroke();
 
   // أطراف الوتر
-  ctx2d.globalAlpha = 0.85;
-  ctx2d.fillStyle = s.color;
-  ctx2d.shadowColor = s.color; ctx2d.shadowBlur = 12;
-  for (const p of [{x:s.ax,y:s.ay},{x:s.bx,y:s.by}]){
-    ctx2d.beginPath(); ctx2d.arc(p.x, p.y, 3.1, 0, 6.2832); ctx2d.fill();
-  }
-  ctx2d.restore();
+  drawGlow(ctx, s.color, s.ax, s.ay, 9, 0.85);
+  drawGlow(ctx, s.color, s.bx, s.by, 9, 0.85);
+  ctx.restore();
 }
 
 function drawLiveString(){
   const keys = Object.keys(app.pinch);
-  ctx2d.save();
-  ctx2d.globalCompositeOperation = "lighter";
-  ctx2d.lineCap = "round";
+  const ctx = fx;
+  ctx.save();
+  ctx.globalCompositeOperation = "lighter";
+  ctx.lineCap = "round";
 
   const h1 = app.hands.find(h => h.key === keys[0]);
   const h2 = app.hands.find(h => h.key === keys[1]);
   if (keys.length === 2 && h1 && h2){
     const a = h1.pinchPoint, b = h2.pinchPoint;
-    ctx2d.setLineDash([9, 7]);
-    ctx2d.strokeStyle = "rgba(255,255,255,.85)";
-    ctx2d.shadowColor = "rgba(142,240,255,.9)";
-    ctx2d.shadowBlur = 16;
-    ctx2d.lineWidth = 2.2;
-    ctx2d.beginPath(); ctx2d.moveTo(a.x,a.y); ctx2d.lineTo(b.x,b.y); ctx2d.stroke();
-    ctx2d.setLineDash([]);
-    ctx2d.fillStyle = "rgba(255,255,255,.95)";
-    for (const p of [a,b]){ ctx2d.beginPath(); ctx2d.arc(p.x,p.y,4,0,6.2832); ctx2d.fill(); }
+    ctx.setLineDash([9, 7]);
+    ctx.strokeStyle = "rgba(255,255,255,.85)";
+    ctx.shadowColor = "rgba(142,240,255,.9)";
+    ctx.shadowBlur = 14;
+    ctx.lineWidth = 2.2;
+    ctx.beginPath(); ctx.moveTo(a.x,a.y); ctx.lineTo(b.x,b.y); ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.shadowBlur = 0;
+    for (const p of [a,b]) drawGlow(ctx, "#ffffff", p.x, p.y, 7, 0.95);
   } else {
     for (const k of keys){
       const st = app.pinch[k];
       const h = app.hands.find(hh => hh.key === k);
       if (!st || !h) continue;
-      ctx2d.setLineDash([7, 8]);
-      ctx2d.strokeStyle = "rgba(255,212,121,.85)";
-      ctx2d.shadowColor = "rgba(255,212,121,.8)";
-      ctx2d.shadowBlur = 12;
-      ctx2d.lineWidth = 1.8;
-      ctx2d.beginPath(); ctx2d.moveTo(st.start.x, st.start.y); ctx2d.lineTo(h.pinchPoint.x, h.pinchPoint.y); ctx2d.stroke();
-      ctx2d.setLineDash([]);
+      ctx.setLineDash([7, 8]);
+      ctx.strokeStyle = "rgba(255,212,121,.85)";
+      ctx.shadowColor = "rgba(255,212,121,.8)";
+      ctx.shadowBlur = 10;
+      ctx.lineWidth = 1.8;
+      ctx.beginPath(); ctx.moveTo(st.start.x, st.start.y); ctx.lineTo(h.pinchPoint.x, h.pinchPoint.y); ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.shadowBlur = 0;
     }
   }
-  ctx2d.restore();
+  ctx.restore();
 }
 
 function drawParticles(dt){
-  ctx2d.save();
-  ctx2d.globalCompositeOperation = "lighter";
+  const ctx = fx;
+  ctx.save();
+  ctx.globalCompositeOperation = "lighter";
   const s = dt/1000;
   for (let i=app.particles.length-1;i>=0;i--){
     const p = app.particles[i];
@@ -790,30 +939,28 @@ function drawParticles(dt){
     p.vx *= (1 - 1.6*s); p.vy *= (1 - 1.1*s);
     p.x += p.vx*s; p.y += p.vy*s;
     const k = 1 - p.life/p.max;
-    ctx2d.globalAlpha = k*0.95;
-    ctx2d.fillStyle = p.color;
-    ctx2d.shadowColor = p.color;
-    ctx2d.shadowBlur = 10;
-    ctx2d.beginPath(); ctx2d.arc(p.x, p.y, p.size*k + 0.4, 0, 6.2832); ctx2d.fill();
+    const r = p.size*k + 0.4;
+    drawGlow(ctx, p.color, p.x, p.y, r*1.35 + 1.5, k);
   }
   for (let i=app.rings.length-1;i>=0;i--){
     const r = app.rings[i];
     r.life += s;
     if (r.life >= r.max){ app.rings.splice(i,1); continue; }
     const k = r.life/r.max;
-    ctx2d.globalAlpha = (1-k)*0.5;
-    ctx2d.strokeStyle = r.color;
-    ctx2d.shadowColor = r.color; ctx2d.shadowBlur = 14;
-    ctx2d.lineWidth = 2*(1-k)+0.6;
-    ctx2d.beginPath(); ctx2d.arc(r.x, r.y, 6 + k*46, 0, 6.2832); ctx2d.stroke();
+    ctx.globalAlpha = (1-k)*0.6;
+    ctx.strokeStyle = r.color;
+    ctx.lineWidth = 2*(1-k)+0.6;
+    ctx.beginPath(); ctx.arc(r.x, r.y, 6 + k*46, 0, 6.2832); ctx.stroke();
   }
-  ctx2d.restore();
+  ctx.restore();
 }
 
 function drawNotes(dt){
-  ctx2d.save();
-  ctx2d.textAlign = "center";
-  ctx2d.textBaseline = "middle";
+  /* النوتة بتترسم على الكانفس الأساسي عشان تفضل حادة وواضحة زي الأول */
+  const ctx = ctx2d;
+  ctx.save();
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
   const s = dt/1000;
   for (let i=app.notes.length-1;i>=0;i--){
     const n = app.notes[i];
@@ -822,18 +969,19 @@ function drawNotes(dt){
     const k = n.life/n.max;
     const y = n.y - n.rise*k;
     const size = Math.max(13, MIN*0.032);
-    ctx2d.globalAlpha = (1-k)*0.98;
-    ctx2d.font = `700 ${size*(1+0.18*(1-k))}px ui-monospace, Menlo, monospace`;
-    ctx2d.fillStyle = "#ffffff";
-    ctx2d.shadowColor = n.color;
-    ctx2d.shadowBlur = 18;
-    ctx2d.fillText(n.text, n.x, y);
-    ctx2d.globalAlpha = (1-k)*0.5;
-    ctx2d.strokeStyle = n.color;
-    ctx2d.lineWidth = 1;
-    ctx2d.beginPath(); ctx2d.arc(n.x, y + size*0.95, 8*(1-k)+2, 0, 6.2832); ctx2d.stroke();
+    ctx.globalAlpha = (1-k)*0.98;
+    ctx.font = `700 ${size*(1+0.18*(1-k))}px ui-monospace, Menlo, monospace`;
+    ctx.fillStyle = "#ffffff";
+    ctx.shadowColor = n.color;
+    ctx.shadowBlur = 18;
+    ctx.fillText(n.text, n.x, y);
+    ctx.shadowBlur = 0;
+    ctx.globalAlpha = (1-k)*0.55;
+    ctx.strokeStyle = n.color;
+    ctx.lineWidth = 1;
+    ctx.beginPath(); ctx.arc(n.x, y + size*0.95, 8*(1-k)+2, 0, 6.2832); ctx.stroke();
   }
-  ctx2d.restore();
+  ctx.restore();
 }
 
 /* --------------------------------- HUD --------------------------------- */
@@ -993,6 +1141,14 @@ function drawSimBackdrop(){
 
 /* ------------------------------ detection ------------------------------ */
 let lastVideoTime = -1, lastDetect = 0;
+/* MediaPipe في وضع الفيديو بيرفض أي timestamp مش أكبر من اللي قبله،
+   و rAF ساعات بيوصل متأخر بعد شغل تقيل (أول فريم / تحميل الموديل).
+   فبنولّد timestamp متزايد دايمًا. */
+let lastDetTs = 0;
+function detTs(t){
+  lastDetTs = Math.max(lastDetTs + 1, Math.round(t));
+  return lastDetTs;
+}
 
 function handsFromResult(res){
   const out = [], seen = Object.create(null);
@@ -1030,23 +1186,81 @@ function processHands(hands, now){
 }
 
 /* ------------------------------- frame --------------------------------- */
+function updateQuality(now){
+  if (app.adaptOff) return;
+  if (now - (app.qAt || 0) < 2000) return;
+  if (now - (app.runStart || now) < 3000) return;
+  const fps = app.fps;
+  if (fps < 26 && qIdx < QUALITY.length - 1){
+    qIdx++; app.qAt = now; app.qGood = 0;
+    resize();
+    log(`quality ${Q().name} · ${fps.toFixed(0)}fps`);
+    return;
+  }
+  if (fps > 52 && qIdx > 0){
+    if (!app.qGood){ app.qGood = now; return; }
+    if (now - app.qGood < 3000) return;
+    qIdx--; app.qAt = now; app.qGood = 0;
+    resize();
+    log(`quality ${Q().name} · ${fps.toFixed(0)}fps`);
+    return;
+  }
+  app.qGood = 0;
+}
+
 function frame(now){
   requestAnimationFrame(frame);
-  const dt = app.lastFrame ? Math.min(70, now - app.lastFrame) : 16;
+  const raw = app.lastFrame ? now - app.lastFrame : 16;
   app.lastFrame = now;
-  app.dtAvg = app.dtAvg*0.9 + dt*0.1;
-  app.fps = 1000/Math.max(1, app.dtAvg);
+  const dt = Math.min(70, raw);           // للحركة (متقيّد)
+  app.dtAvg = app.dtAvg*0.9 + raw*0.1;    // الرقم الحقيقي اللي في الـ HUD
+  /* fps حقيقي: عدّ فريمات على نافذة نص ثانية */
+  app.fpsN++;
+  if (now - app.fpsT0 >= 500){
+    app.fps = app.fpsN * 1000 / Math.max(1, now - app.fpsT0);
+    app.fpsN = 0; app.fpsT0 = now;
+    updateQuality(now);
+  }
 
   if (app.running && SIM){
     processHands(simHands((now - (app.simStart||now))/1000), now);
   } else if (app.running && app.trackingOk){
     const v = app.video;
-    if (v && v.readyState >= 2 && v.currentTime !== lastVideoTime && now - lastDetect > 26){
+    if (v && v.readyState >= 2 && v.currentTime !== lastVideoTime && now - lastDetect > 26 + Q().detGap){
       lastVideoTime = v.currentTime; lastDetect = now;
       try {
-        const res = app.landmarker.detectForVideo(v, now);
+        const t0 = performance.now();
+        const res = app.landmarker.detectForVideo(v, detTs(now));
+        const ms = performance.now() - t0;
+        app.detMs = app.detMs ? app.detMs*0.85 + ms*0.15 : ms;
+        app.detCount++;
+        if (app.detCount === 25) log(`track ${app.delegate} · ${Math.round(app.detMs)}ms`);
+        /* GPU شغال بس بطيء بشكل غير طبيعي؟ CPU أسرع منه — بنحوّل مرة واحدة.
+           بناخد أقل ٣ قياسات (min) عشان أول فريمات التسخين متخدعناش. */
+        app.detHist.push(ms);
+        if (app.detHist.length > 6) app.detHist.shift();
+        if (app.delegate === "GPU" && app.detHist.length >= 3 && !app.switching){
+          const recent = Math.min.apply(null, app.detHist.slice(-3));
+          if (recent > 120){
+            app.switching = true;
+            log(`gpu slow ${Math.round(recent)}ms → cpu`);
+            switchToCPU();
+          }
+        }
         processHands(handsFromResult(res), now);
-      } catch (err){ log("detect error: " + (err && err.message ? err.message : "unknown")); }
+      } catch (err){
+        app.detErrors = (app.detErrors || 0) + 1;
+        const m = String((err && err.message) || "unknown").split("\n")[0].slice(0, 70);
+        if (app.detErrors < 4) log("detect error: " + m);
+        if (app.delegate === "GPU" && app.detErrors >= 2 && !app.switching){
+          app.switching = true;
+          switchToCPU();
+        } else if (app.detErrors === 6 && !app.switching && !app.resetOnce){
+          /* الجراف وقع خلاص — بنعيد بناء الموديل مرة واحدة على نفس الـ delegate */
+          app.resetOnce = true; app.switching = true;
+          rebuildLandmarker();
+        }
+      }
     }
   } else if (!app.running){
     app.hands = [];
@@ -1054,6 +1268,8 @@ function frame(now){
 
   drawVideo();
   if (SIM) drawSimBackdrop();
+
+  fx.clearRect(0, 0, W, H);
 
   if (app.running){
     if (CFG.showSkeleton) for (const h of app.hands) drawSkeleton(h);
@@ -1097,6 +1313,7 @@ function reveal(){
   app.running = true;
   app.lastFrame = 0;
   app.simStart = nowMs();
+  app.runStart = nowMs();
   showHint("pinch بالإبهام والسبابة → افتح إيديك → مرّر صباعك على الوتر", 11000);
 }
 
@@ -1124,6 +1341,8 @@ async function startWithCamera(){
 
     setBoot("loading hand model (≈11 MB, once)…");
     app.landmarker = await createLandmarker();
+    setBoot("checking tracking speed…");
+    await pickDelegate(app.video);
     app.trackingOk = true;
     app.inputMode = "camera";
     setBoot("ready");
@@ -1182,8 +1401,11 @@ document.addEventListener("visibilitychange", ()=>{
 
 /* ------------------------------ public API ----------------------------- */
 window.__airharp = {
-  app, CFG, log, addString, pluckString, simHands,
+  app, CFG, log, addString, pluckString, simHands, QUALITY,
   mapLm, view, frameSize, syncFrameSize, computeView,
+  fxCanvas,
+  quality: ()=>({ idx:qIdx, ...Q(), fx:FXS, dpr:DPR }),
+  setQuality: (i)=>{ qIdx = clamp(i|0, 0, QUALITY.length-1); resize(); },
   audio: ()=> app.audio,
   selfTest: (f)=> app.audio ? app.audio.selfTest(f) : null,
   state: ()=>({
@@ -1192,6 +1414,8 @@ window.__airharp = {
     strings: app.strings.length, plucks: app.plucks,
     notes: app.notes.length, particles: app.particles.length,
     level: app.level, fps: +app.fps.toFixed(1),
+    delegate: app.delegate, detMs: +(app.detMs || 0).toFixed(1), detCount: app.detCount,
+    quality: Q().name, fx: FXS, dpr: DPR,
     freq: app.strings.map(s=>+s.freq.toFixed(1)),
     names: app.strings.map(s=>noteName(s.freq)),
     ctx: app.audio ? app.audio.ctx.state : "none",
