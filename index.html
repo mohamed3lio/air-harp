@@ -377,6 +377,7 @@ function resize(){
   canvas.style.width = W+"px";
   canvas.style.height = H+"px";
   ctx2d.setTransform(DPR,0,0,DPR,0,0);
+  if (app.video) refreshFrameSize(app.video);
   onResizeStrings();
 }
 window.addEventListener("resize", ()=>{ resize(); }, { passive:true });
@@ -410,6 +411,14 @@ const app = {
 
 const view = { dx:0, dy:0, dw:1, dh:1, vw:1280, vh:720 };
 
+/* مقاس الفريم اللي بيتعرض فعلاً.
+   على الموبايل (بورتريه) video.videoWidth/Height ساعات بيرجّعوا مقاس
+   السينسور بالعرض (مثلاً 640x480) بينما الفريم نفسه بالطول (480x640)،
+   و MediaPipe بيقرا الفريم زي ما بيتعرض. فلو حسبنا التحويل من
+   videoWidth/Height المحورين بيتبدلوا والوتر/الهيكل بيطلع متدوّر ٩٠°.
+   بنقيس المقاس الحقيقي بـ createImageBitmap ونستخدمه هو. */
+const frameSize = { w:0, h:0 };
+
 function computeView(vw, vh){
   if (!vw || !vh) { vw = 1280; vh = 720; }
   const s = Math.max(W/vw, H/vh);
@@ -419,6 +428,31 @@ function computeView(vw, vh){
 }
 function mapLm(lm){
   return { x: W - (view.dx + lm.x*view.dw), y: view.dy + lm.y*view.dh };
+}
+
+async function probeFrameSize(v){
+  let w = 0, h = 0;
+  try {
+    if (window.createImageBitmap && v && v.readyState >= 2){
+      const bmp = await createImageBitmap(v);
+      w = bmp.width || 0; h = bmp.height || 0;
+      if (bmp.close) bmp.close();
+    }
+  } catch(e){}
+  if (!w || !h){ w = v.videoWidth || 0; h = v.videoHeight || 0; }
+  return { w, h };
+}
+
+async function syncFrameSize(v){
+  if (!v) return false;
+  const { w, h } = await probeFrameSize(v);
+  if (!w || !h) return false;
+  frameSize.w = w; frameSize.h = h;
+  if (w !== view.vw || h !== view.vh) computeView(w, h);
+  return true;
+}
+function refreshFrameSize(v){
+  if (v) syncFrameSize(v).catch(()=>{});
 }
 
 /* -------------------------------- log ---------------------------------- */
@@ -604,7 +638,10 @@ async function startCamera(){
     setTimeout(res, 1500);
   });
   app.video = v;
-  computeView(v.videoWidth || 1280, v.videoHeight || 720);
+  const ok = await syncFrameSize(v);
+  if (!ok) computeView(v.videoWidth || 1280, v.videoHeight || 720);
+  /* الموبايل بيبلّغ المقاس الحقيقي متأخر شوية، فبنعيد القياس كام مرة */
+  for (const d of [300, 800, 1600, 3000]) setTimeout(()=>{ if (app.video === v) refreshFrameSize(v); }, d);
   return stream;
 }
 /* ------------------------------- drawing ------------------------------- */
@@ -616,8 +653,8 @@ function drawVideo(){
     ctx2d.fillStyle = g; ctx2d.fillRect(0,0,W,H);
     return;
   }
-  if (v.videoWidth !== view.vw || v.videoHeight !== view.vh){
-    computeView(v.videoWidth, v.videoHeight);
+  if (frameSize.w && (frameSize.w !== view.vw || frameSize.h !== view.vh)){
+    computeView(frameSize.w, frameSize.h);
   }
   ctx2d.save();
   ctx2d.translate(W,0); ctx2d.scale(-1,1);
@@ -1146,6 +1183,7 @@ document.addEventListener("visibilitychange", ()=>{
 /* ------------------------------ public API ----------------------------- */
 window.__airharp = {
   app, CFG, log, addString, pluckString, simHands,
+  mapLm, view, frameSize, syncFrameSize, computeView,
   audio: ()=> app.audio,
   selfTest: (f)=> app.audio ? app.audio.selfTest(f) : null,
   state: ()=>({
