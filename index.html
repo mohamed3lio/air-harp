@@ -101,6 +101,9 @@
     opacity:0;transition:opacity .6s ease;pointer-events:none;max-width:94vw;overflow:hidden;text-overflow:ellipsis;
   }
   #hint.on{opacity:.9}
+  /* فلاش أبيض لحظة فتح الكاميرا: بيرفع الإضاءة على الوش شوية فالكاميرا
+     بتظبط التعريض بدري بدل ما تنزل على 10 فريم في الضلمة */
+  #flash{position:fixed;inset:0;z-index:8;background:#fff;opacity:0;pointer-events:none}
   @media (max-width:420px){ #hud{font-size:9px;min-width:178px;max-width:74vw} #hint{font-size:11px} }
 </style>
 </head>
@@ -114,6 +117,8 @@
   <div class="row"><span class="k">fps</span><span class="v" id="h-fps">--</span></div>
   <div class="row"><span class="k">frame</span><span class="v" id="h-frame">--</span></div>
   <div class="row"><span class="k">cam</span><span class="v" id="h-cam">--</span></div>
+  <div class="row"><span class="k">real</span><span class="v" id="h-real">--</span></div>
+  <div class="row"><span class="k">lum</span><span class="v" id="h-lum">--</span></div>
   <div class="row"><span class="k">hands</span><span class="v" id="h-hands">0</span></div>
   <div class="row"><span class="k">points</span><span class="v" id="h-points">0</span></div>
   <div class="row"><span class="k">strings</span><span class="v" id="h-strings">0</span></div>
@@ -129,6 +134,7 @@
 </div>
 
 <div id="hint"></div>
+<div id="flash"></div>
 
 <div id="start">
   <div class="card">
@@ -534,17 +540,21 @@ function placeVideo(){
   v.style.height = view.dh + "px";
 }
 
-/* معدل الكاميرا الحقيقي اللي واصل للشاشة — ده الرقم اللي بيبان في الهود */
-const camStat = { fps:0, w:0, h:0, frames:0, t0:0, on:false };
+/* معدل الكاميرا الحقيقي اللي واصل للشاشة + سطوع الصورة.
+   الـ fps هنا مقاس من الفريمات نفسها مش من كلام التراك، والـ lum متوسط
+   الإضاءة من عيّنة صغيرة (32x24) كل ٧٠٠ms — عشان نشوف لو الـ 10 فريم
+   مرتبطة بالضلمة ولا لأ. */
+const camStat = { fps:0, w:0, h:0, frames:0, t0:0, on:false, lum:-1, lumAt:0 };
 function startCamMeter(v){
   if (!v || typeof v.requestVideoFrameCallback !== "function") return;
-  camStat.on = true; camStat.frames = 0; camStat.t0 = performance.now();
+  camStat.on = true; camStat.frames = 0; camStat.t0 = performance.now(); camStat.lumAt = 0;
   const tick = (now, meta)=>{
     if (!camStat.on || !v) return;
     camStat.frames++;
     if (meta && meta.width){ camStat.w = meta.width; camStat.h = meta.height; }
     const el = now - camStat.t0;
     if (el >= 1000){ camStat.fps = camStat.frames*1000/el; camStat.frames = 0; camStat.t0 = now; }
+    if (now - camStat.lumAt >= 700){ camStat.lumAt = now; camStat.lum = sampleLuma(v); }
     v.requestVideoFrameCallback(tick);
   };
   v.requestVideoFrameCallback(tick);
@@ -1031,14 +1041,13 @@ async function switchToCPU(){
 }
 
 /* ------------------------------- camera -------------------------------
-   المشكلة: كروم على أندرويد لما تطلب دقة كبيرة بـ frameRate "ideal" بس بيتفاوض
-   على 10fps (الـ HUD كان بيقول 720x960 10fps) فالحركة تبان تقيلة حتى لو الرسومات
-   بتجري 56fps. الحل هنا تلات حاجات:
-   1) بنطلب 30 صريح بـ min/ideal/max مش ideal لوحده.
-   2) بنجرب سلم دقات من الأصغر للأكبر (640x480 ثم 960x540 ثم 720x960).
-   3) بعد التشغيل بنقيس الفريمات الحقيقية اللي واصلة من الفيديو نفسه، ولو لسه
-      أقل من 24 بننزل الدقة على نفس التراك من غير ما نعيد فتح الكاميرا.
-   التراكينج مش محتاج دقة أعلى من 640x480، فالأولوية للفريمات. */
+   المشكلة اللي بنحلها هنا: على أندرويد كروم ساعات بيفاوض على 10 فريم في الثانية
+   للكاميرا، وده بيخلي الصورة تقيلة حتى لو الرسومات بتجري 56fps. الأسباب المعروفة:
+   ١) دقة عالية من غير حد أدنى على الـ frameRate.
+   ٢) ضوء واطي: الكاميرا بتطوّل التعريض فتنزل لـ 10-15 فريم.
+   فالكود هنا بيعمل تلات حاجات: بيطلب 30 صريح بـ min، بيقيس الفريمات الحقيقية،
+   وبيجرّب يفكّ التعريض (exposureTime/الفلاش) ويقيس تاني. وكل قياس بيتكتب في الهود
+   (cam = كلام التراك، real = الفريمات الحقيقية، lum = نسبة الإضاءة). */
 const CAM_STEPS = [
   { width:{ideal:640}, height:{ideal:480}, frameRate:{min:24,ideal:30,max:30} },
   { width:{ideal:960}, height:{ideal:540}, frameRate:{min:24,ideal:30,max:30} },
@@ -1047,12 +1056,23 @@ const CAM_STEPS = [
   { width:{ideal:720}, height:{ideal:960}, frameRate:{ideal:30} },
   { frameRate:{ideal:30} },
 ];
-/* لو الكاميرا فتحت على فريمات واطية، دي خطوات النزول بالدقة على نفس التراك */
-const CAM_RETUNE = [
-  { width:{ideal:480}, height:{ideal:360}, frameRate:{min:24,ideal:30,max:30} },
-  { width:{ideal:320}, height:{ideal:240}, frameRate:{min:24,ideal:30,max:30} },
-  { width:{ideal:480}, height:{ideal:360}, frameRate:{ideal:30} },
-];
+const camInfo = { trackW:0, trackH:0, trackFps:0, tAt:0, fps:0, diag:null, caps:null, torch:false, bright:1 };
+
+/* متوسط السطوع من عيّنة صغيرة — رخيصة جدًا (768 بكسل) وبتتحسب مرتين في التانية */
+const lumCanvas = document.createElement("canvas");
+lumCanvas.width = 32; lumCanvas.height = 24;
+let lumCtx = null;
+try{ lumCtx = lumCanvas.getContext("2d", { willReadFrequently:true }); }catch(e){}
+function sampleLuma(v){
+  try{
+    if (!lumCtx || !v || v.readyState < 2 || !v.videoWidth) return -1;
+    lumCtx.drawImage(v, 0, 0, 32, 24);
+    const d = lumCtx.getImageData(0, 0, 32, 24).data;
+    let sum = 0;
+    for (let i = 0; i < d.length; i += 4) sum += d[i]*0.2126 + d[i+1]*0.7152 + d[i+2]*0.0722;
+    return sum / (d.length/4) / 255;
+  }catch(e){ return -1; }
+}
 function camSettings(tr){
   try{ return (tr && tr.getSettings && tr.getSettings()) || null; }catch(e){ return null; }
 }
@@ -1061,7 +1081,7 @@ function camLabel(tr){
   if (!s) return "camera ?";
   return `camera ${s.width || "?"}x${s.height || "?"} @${s.frameRate ? Math.round(s.frameRate) : "?"}`;
 }
-/* بنلف على سلم الدقات لحد أول واحدة الكاميرا تقبلها */
+/* سلم الدقات: أول واحدة الكاميرا تقبلها هي اللي بنشتغل عليها */
 async function openCamera(){
   let lastErr = null;
   for (let i = 0; i < CAM_STEPS.length; i++){
@@ -1075,7 +1095,7 @@ async function openCamera(){
   }
   throw lastErr || new Error("camera failed");
 }
-/* قياس الفريمات الحقيقية الواصلة من الفيديو (مش اللي التراك بيدّعيها) */
+/* قياس الفريمات الحقيقية الواصلة من الفيديو (مش كلام التراك) */
 function measureCamFps(v, ms){
   return new Promise(res=>{
     if (!v || typeof v.requestVideoFrameCallback !== "function") return res(0);
@@ -1091,39 +1111,143 @@ function measureCamFps(v, ms){
     setTimeout(finish, ms + 500);
   });
 }
-async function startCamera(){
-  const { stream, tr } = await openCamera();
-  const v = document.getElementById("cam") || document.createElement("video");
+function prepVideoEl(v){
   v.playsInline = true; v.muted = true; v.autoplay = true;
   v.setAttribute("playsinline", ""); v.setAttribute("webkit-playsinline", "");
   v.setAttribute("autoplay", ""); v.setAttribute("muted", "");
   if ("disablePictureInPicture" in v) v.disablePictureInPicture = true;
   if (!v.isConnected) document.body.insertBefore(v, canvas);
-  /* الفيديو لازم يفضل ظاهر ومرئي: أي display:none أو visibility:hidden بيخلي
+  /* الفيديو لازم يفضل ظاهر ومرئي: display:none أو visibility:hidden بيخلي
      كروم يبطّأ أو يوقف ضخ الفريمات للعنصر */
   v.style.display = "block";
   v.style.visibility = "visible";
   v.style.opacity = "1";
+}
+async function bindStream(v, stream){
   v.srcObject = stream;
-  await v.play();
+  try{ await v.play(); }catch(e){}
+}
+/* فلاش أبيض قصير أول ما الكاميرا تفتح: بيرفع الإضاءة على الوش فالتعريض
+   بيلاقي حل بسرعة بدل ما يقعد على 10 فريم */
+function flashBoard(){
+  const f = document.getElementById("flash");
+  if (!f) return;
+  f.style.transition = "none";
+  f.style.opacity = "0.75";
+  setTimeout(()=>{ f.style.transition = "opacity .9s ease"; f.style.opacity = "0"; }, 900);
+}
+/* كل محاولات التعريض والفلاش: كل واحدة في try/catch، الجهاز اللي مش بيدعمها
+   بيكمّل عادي من غير أي كراش */
+async function setTorch(tr, on){
+  try{
+    await tr.applyConstraints({ advanced:[{ torch: !!on }] });
+    camInfo.torch = !!on;
+    log("torch " + (on ? "on" : "off"));
+    return true;
+  }catch(e){ log("torch " + (on ? "on" : "off") + " n/a"); return false; }
+}
+async function tuneExposure(tr){
+  let caps = null;
+  try{ caps = tr.getCapabilities ? tr.getCapabilities() : null; }catch(e){}
+  if (!caps){ log("caps: none"); return; }
+  camInfo.caps = caps;
+  const modes = Array.isArray(caps.exposureMode) ? caps.exposureMode.join("/") : "-";
+  const et = caps.exposureTime ? `${Math.round(caps.exposureTime.min)}-${Math.round(caps.exposureTime.max)}` : "-";
+  const ec = caps.exposureCompensation ? `${Math.round(caps.exposureCompensation.min)}-${Math.round(caps.exposureCompensation.max)}` : "-";
+  log(`caps exp ${modes} · t ${et} · ec ${ec} · torch ${caps.torch ? "y" : "n"}`);
+  const tries = [];
+  /* أقصر تعريض ممكن = أعلى فريمات في الضلمة (الصورة تبقى أغمق وبنعوّضها بالسطوع) */
+  if (Array.isArray(caps.exposureMode) && caps.exposureMode.includes("manual") && caps.exposureTime){
+    tries.push({ name:"manual min", c:{ advanced:[{ exposureMode:"manual", exposureTime: caps.exposureTime.min }] } });
+  }
+  if (Array.isArray(caps.exposureMode) && caps.exposureMode.includes("continuous")){
+    tries.push({ name:"continuous", c:{ advanced:[{ exposureMode:"continuous" }] } });
+  }
+  if (caps.exposureCompensation){
+    tries.push({ name:"ec max", c:{ advanced:[{ exposureCompensation: caps.exposureCompensation.max }] } });
+  }
+  for (const t of tries){
+    try{
+      await tr.applyConstraints(t.c);
+      log("exp " + t.name + " ok");
+    }catch(e){ log("exp " + t.name + " n/a"); }
+  }
+}
+/* تفتيح طبقة الفيديو نفسها في الضلمة — مش بيزود الفريمات، بس بيخلي الصورة تبان */
+function applyLowLightLook(v, lum){
+  const L = (typeof lum === "number" && lum >= 0) ? lum : camStat.lum;
+  let b = 1;
+  if (L >= 0 && L < 0.10) b = 1.95;
+  else if (L >= 0 && L < 0.18) b = 1.6;
+  else if (L >= 0 && L < 0.26) b = 1.35;
+  else if (L >= 0 && L < 0.34) b = 1.15;
+  if (b <= 1){ v.style.filter = ""; camInfo.bright = 1; return; }
+  v.style.filter = `brightness(${b}) contrast(${(1 + (b - 1) * 0.28).toFixed(2)}) saturate(1.05)`;
+  camInfo.bright = b;
+  log(`bright x${b.toFixed(2)} · lum ${L >= 0 ? Math.round(L*100) : "?"}%`);
+}
+/* الاختبار الحاسم: 320x240 بـ 30 صريح. لو الفريمات فضلت 10 يبقى الدقة مش
+   السبب خالص، السبب الضوء/التعريض. بيرجّع الستريم لو نجح، أو null لو فشل. */
+async function diagLowRes(v){
+  try{
+    const cur = v.srcObject;
+    for (const t of (cur && cur.getTracks ? cur.getTracks() : [])) t.stop();
+    v.srcObject = null;
+    const stream = await navigator.mediaDevices.getUserMedia({
+      video:{ facingMode:{ideal:"user"}, width:{ideal:320}, height:{ideal:240}, frameRate:{min:30,ideal:30,max:30} },
+      audio:false,
+    });
+    await bindStream(v, stream);
+    const fps = await measureCamFps(v, 1200);
+    return { stream, tr: stream.getVideoTracks()[0], fps };
+  }catch(e){ log("diag failed " + (e && e.name ? e.name : "")); return null; }
+}
+async function restoreMain(v){
+  try{
+    const cur = v.srcObject;
+    for (const t of (cur && cur.getTracks ? cur.getTracks() : [])) t.stop();
+    v.srcObject = null;
+  }catch(e){}
+  const o = await openCamera();
+  await bindStream(v, o.stream);
+  return o;
+}
+async function startCamera(){
+  const v = document.getElementById("cam") || document.createElement("video");
+  prepVideoEl(v);
   app.video = v;
   placeVideo();
+  flashBoard();
+  let opened = await openCamera();
+  await bindStream(v, opened.stream);
   startCamMeter(v);
-  /* لو الفريمات الحقيقية أقل من ٢٤، بننزل الدقة على نفس التراك وبنقيس تاني */
   let fps = await measureCamFps(v, 900);
-  if (fps && fps < 24){
-    for (const step of CAM_RETUNE){
-      try{
-        await tr.applyConstraints(Object.assign({ facingMode:{ideal:"user"} }, step));
-        await new Promise(r=>setTimeout(r, 400));
-        const f2 = await measureCamFps(v, 700);
-        fps = f2;
-        log(`retune ${camLabel(tr)} · ${Math.round(f2)}fps`);
-        if (f2 >= 24) break;
-      }catch(e){}
+  log(`${camLabel(opened.tr)} · real ${Math.round(fps)}fps`);
+
+  /* لو الفريمات واطية: نشوف إمكانيات التعريض والفلاش، وبعدين الاختبار الحاسم */
+  if (fps < 22){
+    await tuneExposure(opened.tr);
+    if (camInfo.caps && camInfo.caps.torch && camStat.lum >= 0 && camStat.lum < 0.2) await setTorch(opened.tr, true);
+    const d = await diagLowRes(v);
+    if (d){
+      camInfo.diag = { w:320, h:240, fps:+d.fps.toFixed(1) };
+      log(`diag 320x240@30 · real ${Math.round(d.fps)}fps`);
+      if (d.fps >= 24){
+        opened = { stream:d.stream, tr:d.tr };
+        fps = d.fps;
+      } else {
+        opened = await restoreMain(v);
+        fps = await measureCamFps(v, 700);
+        log(`back ${camLabel(opened.tr)} · ${Math.round(fps)}fps`);
+      }
+    } else {
+      opened = await restoreMain(v);
+      fps = await measureCamFps(v, 700);
     }
   }
-  log(`${camLabel(tr)} · real ${Math.round(fps)}fps`);
+  camInfo.fps = fps;
+  if (fps < 22) applyLowLightLook(v, camStat.lum);
+
   await new Promise(res=>{
     if (v.videoWidth) return res();
     v.onloadedmetadata = ()=>res();
@@ -1134,7 +1258,9 @@ async function startCamera(){
   if (!ok) computeView(v.videoWidth || 1280, v.videoHeight || 720);
   /* الموبايل بيبلّغ المقاس الحقيقي متأخر شوية، فبنعيد القياس كام مرة */
   for (const d of [300, 800, 1600, 3000]) setTimeout(()=>{ if (app.video === v) refreshFrameSize(v); }, d);
-  return stream;
+  /* وبعد ما الضوء يستقر، نظبط السطوع على القراءة الحقيقية */
+  setTimeout(()=>{ if (app.video === v) applyLowLightLook(v, camStat.lum); }, 3200);
+  return v.srcObject;
 }
 /* ------------------------------- drawing ------------------------------- */
 function drawVideo(){
@@ -1364,6 +1490,8 @@ const hud = {
   fps: document.getElementById("h-fps"),
   frame: document.getElementById("h-frame"),
   cam: document.getElementById("h-cam"),
+  real: document.getElementById("h-real"),
+  lum: document.getElementById("h-lum"),
   hands: document.getElementById("h-hands"),
   points: document.getElementById("h-points"),
   strings: document.getElementById("h-strings"),
@@ -1382,9 +1510,19 @@ function updateHud(now, dt){
   hud.last = now;
   hud.fps.textContent = app.fps.toFixed(1);
   hud.frame.textContent = app.dtAvg.toFixed(1) + "ms";
-  hud.cam.textContent = camStat.fps
-    ? (camStat.w ? camStat.w + "x" + camStat.h + " " : "") + camStat.fps.toFixed(0) + "fps"
+  /* cam = اللي التراك بيقوله، real = الفريمات الحقيقية، lum = نسبة الإضاءة */
+  if (now - camInfo.tAt > 900){
+    camInfo.tAt = now;
+    const tr = (app.video && app.video.srcObject && app.video.srcObject.getVideoTracks)
+      ? app.video.srcObject.getVideoTracks()[0] : null;
+    const s = camSettings(tr);
+    if (s){ camInfo.trackW = s.width || 0; camInfo.trackH = s.height || 0; camInfo.trackFps = s.frameRate || 0; }
+  }
+  hud.cam.textContent = camInfo.trackW
+    ? camInfo.trackW + "x" + camInfo.trackH + " @" + Math.round(camInfo.trackFps)
     : "--";
+  hud.real.textContent = camStat.fps ? camStat.fps.toFixed(0) + "fps" : "--";
+  hud.lum.textContent = camStat.lum >= 0 ? Math.round(camStat.lum * 100) + "%" : "--";
   hud.hands.textContent = app.handCount;
   hud.points.textContent = app.pointCount;
   hud.strings.textContent = app.strings.length;
@@ -1790,6 +1928,10 @@ window.addEventListener("keydown", (e)=>{
   else if (k === "c" && app.strings.length){ app.strings.length = 0; log("strings cleared"); }
   else if (k === "h"){ CFG.showSkeleton = !CFG.showSkeleton; log("skeleton " + (CFG.showSkeleton?"on":"off")); }
   else if (k === "d"){ hud.el.classList.toggle("on"); }
+  else if (k === "t" && app.video && app.video.srcObject && app.video.srcObject.getVideoTracks){
+    const tr = app.video.srcObject.getVideoTracks()[0];
+    if (tr) setTorch(tr, !camInfo.torch);
+  }
 });
 
 document.addEventListener("visibilitychange", ()=>{
@@ -1821,6 +1963,13 @@ window.__airharp = {
     ctx: app.audio ? app.audio.ctx.state : "none",
     cam: {
       fps: +camStat.fps.toFixed(1), w: camStat.w, h: camStat.h,
+      trackW: camInfo.trackW, trackH: camInfo.trackH, trackFps: +(+camInfo.trackFps).toFixed(1),
+      lum: +(+camStat.lum).toFixed(3), bright: camInfo.bright, torch: camInfo.torch,
+      diag: camInfo.diag, firstFps: +(+camInfo.fps).toFixed(1),
+      caps: camInfo.caps ? { exposureMode: camInfo.caps.exposureMode || null,
+        exposureTime: camInfo.caps.exposureTime || null,
+        exposureCompensation: camInfo.caps.exposureCompensation || null,
+        torch: !!camInfo.caps.torch } : null,
       inDom: !!(app.video && app.video.isConnected),
       display: app.video ? app.video.style.display : "none",
       rect: app.video ? (()=>{ const r = app.video.getBoundingClientRect();
@@ -1840,4 +1989,3 @@ log("boot ok" + (SIM ? " (sim)" : "") + " · tracker in worker");
 </script>
 </body>
 </html>
-
