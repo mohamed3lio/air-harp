@@ -15,12 +15,17 @@
   *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
   html,body{margin:0;height:100%;background:#04060a;overflow:hidden;overscroll-behavior:none}
   body{font-family:var(--ar);color:#eaf6ff;touch-action:none}
-  #stage{position:fixed;inset:0;width:100%;height:100%;display:block}
+  #stage{position:fixed;inset:0;width:100%;height:100%;display:block;z-index:1}
+  /* الكاميرا بقت طبقة فيديو حقيقية تحت الكانفس، مش صورة بنرسمها بإيدينا كل فريم.
+     المتصفح بيعرضها من الـ compositor بمعدل الكاميرا نفسه وبتوقيت مظبوط، فالحركة
+     تبقى ناعمة حتى لو الـ JS اتأخر فريم. الكانفس شفاف وبيرسم فوقها الأوتار بس. */
+  #cam{position:fixed;left:0;top:0;width:100%;height:100%;display:block;z-index:0;
+       object-fit:cover;transform:scaleX(-1);pointer-events:none;background:#04060a}
   /* طبقة الجلو على canvas منفصل بدقة أقل. من غير mix-blend-mode: أي بلند على
      طبقة كاملة فوق فيديو شغال كان بيخلّي المتصفح يعيد قراءة الخلفية كل فريم،
      وده كان أغلى حاجة على الموبايل. الـ canvas شفاف أصلاً فالعادي شكله زي ما هو.
      الـ vignette والخطوط الرقيقة بقوا مرسومين جوه الكانفس نفسه (شوف buildVignette) */
-  #fx{position:fixed;inset:0;width:100%;height:100%;display:block;pointer-events:none}
+  #fx{position:fixed;inset:0;width:100%;height:100%;display:block;pointer-events:none;z-index:2}
 
   /* ---------- HUD ---------- */
   #hud{
@@ -100,6 +105,7 @@
 </style>
 </head>
 <body>
+<video id="cam" playsinline muted autoplay aria-hidden="true"></video>
 <canvas id="stage"></canvas>
 <canvas id="fx"></canvas>
 
@@ -107,6 +113,7 @@
   <div class="title">AIR HARP v1.0</div>
   <div class="row"><span class="k">fps</span><span class="v" id="h-fps">--</span></div>
   <div class="row"><span class="k">frame</span><span class="v" id="h-frame">--</span></div>
+  <div class="row"><span class="k">cam</span><span class="v" id="h-cam">--</span></div>
   <div class="row"><span class="k">hands</span><span class="v" id="h-hands">0</span></div>
   <div class="row"><span class="k">points</span><span class="v" id="h-points">0</span></div>
   <div class="row"><span class="k">strings</span><span class="v" id="h-strings">0</span></div>
@@ -410,7 +417,9 @@ class HarpAudio {
 
 /* -------------------------------- canvas ------------------------------- */
 const canvas = document.getElementById("stage");
-const ctx2d  = canvas.getContext("2d", { alpha:false });
+/* الكانفس بقى شفاف: الفيديو نفسه بقى طبقة تحته، والكانفس بيرسم الأوتار والهيكل
+   والـ vignette فوقه بس. ده اللي خلّى صورة الكاميرا ناعمة. */
+const ctx2d  = canvas.getContext("2d", { alpha:true });
 const fxCanvas = document.getElementById("fx");
 const fx = fxCanvas.getContext("2d");
 let W = 1, H = 1, DPR = 1, MIN = 1, FXS = 0.7;
@@ -512,6 +521,33 @@ function computeView(vw, vh){
   const dw = vw*s, dh = vh*s;
   view.dx = (W-dw)/2; view.dy = (H-dh)/2;
   view.dw = dw; view.dh = dh; view.vw = vw; view.vh = vh;
+  placeVideo();
+}
+/* نفس حساب الـ cover اللي كان بيتعمل في drawImage، بس على عنصر الفيديو نفسه
+   عشان الفيديو والهيكل يفضلوا متراكبين بالظبط زي الأول. */
+function placeVideo(){
+  const v = app.video;
+  if (!v) return;
+  v.style.left   = view.dx + "px";
+  v.style.top    = view.dy + "px";
+  v.style.width  = view.dw + "px";
+  v.style.height = view.dh + "px";
+}
+
+/* معدل الكاميرا الحقيقي اللي واصل للشاشة — ده الرقم اللي بيبان في الهود */
+const camStat = { fps:0, w:0, h:0, frames:0, t0:0, on:false };
+function startCamMeter(v){
+  if (!v || typeof v.requestVideoFrameCallback !== "function") return;
+  camStat.on = true; camStat.frames = 0; camStat.t0 = performance.now();
+  const tick = (now, meta)=>{
+    if (!camStat.on || !v) return;
+    camStat.frames++;
+    if (meta && meta.width){ camStat.w = meta.width; camStat.h = meta.height; }
+    const el = now - camStat.t0;
+    if (el >= 1000){ camStat.fps = camStat.frames*1000/el; camStat.frames = 0; camStat.t0 = now; }
+    v.requestVideoFrameCallback(tick);
+  };
+  v.requestVideoFrameCallback(tick);
 }
 function mapLm(lm){
   return { x: W - (view.dx + lm.x*view.dw), y: view.dy + lm.y*view.dh };
@@ -781,7 +817,7 @@ function trackerFail(msg){
   trackerSettle(false);
 }
 
-function makeCaptureCanvas(){
+function captureSize(){
   const long = Q().cap || 256;
   const fw = frameSize.w || 640, fh = frameSize.h || 480;
   const ar = (fw && fh) ? fw / fh : 4/3;
@@ -789,6 +825,10 @@ function makeCaptureCanvas(){
   if (ar >= 1){ cw = long; ch = Math.round(long / ar); }
   else { ch = long; cw = Math.round(long * ar); }
   cw = Math.max(2, cw - (cw % 2)); ch = Math.max(2, ch - (ch % 2));
+  return { cw, ch };
+}
+function makeCaptureCanvas(){
+  const { cw, ch } = captureSize();
   if (TRACK.cap && TRACK.cw === cw && TRACK.ch === ch) return;
   TRACK.cap = new OffscreenCanvas(cw, ch);
   TRACK.capCtx = TRACK.cap.getContext("2d", { alpha:false, desynchronized:true });
@@ -858,11 +898,28 @@ function pumpTracker(now, v){
   if (!TRACK.ready || TRACK.busy || !v || v.readyState < 2 || document.hidden) return;
   if (v.currentTime === TRACK.lastVideoTime) return;
   if (now - TRACK.lastSent < 40) return;
+  const { cw, ch } = captureSize();
+  TRACK.lastSent = now; TRACK.lastVideoTime = v.currentTime; TRACK.busy = true;
+  /* الصورة اللي بتتبعت للتراكينج بتتصغّر بـ createImageBitmap: التصغير بيحصل
+     على thread تاني مش على الـ main thread، ومفيش drawImage ولا transferToImageBitmap
+     على الكانفس — يعني مفيش أي حاجة بتقف في طريق عرض الفيديو. */
+  if (TRACK.useBitmap !== false && window.createImageBitmap){
+    createImageBitmap(v, { resizeWidth: cw, resizeHeight: ch, resizeQuality: "low" })
+      .then((bmp)=>{
+        if (!TRACK.worker){ if (bmp.close) bmp.close(); TRACK.busy = false; return; }
+        TRACK.cw = cw; TRACK.ch = ch;
+        TRACK.worker.postMessage({ type:"frame", bitmap:bmp, ts: detTs(nowMs()) }, [bmp]);
+      })
+      .catch((err)=>{
+        TRACK.useBitmap = false; TRACK.busy = false;
+        log("bitmap capture → canvas fallback");
+      });
+    return;
+  }
   try {
     makeCaptureCanvas();
     TRACK.capCtx.drawImage(v, 0, 0, TRACK.cw, TRACK.ch);
     const bmp = TRACK.cap.transferToImageBitmap();
-    TRACK.busy = true; TRACK.lastSent = now; TRACK.lastVideoTime = v.currentTime;
     TRACK.worker.postMessage({ type:"frame", bitmap:bmp, ts: detTs(now) }, [bmp]);
   } catch (err){
     TRACK.busy = false;
@@ -974,24 +1031,33 @@ async function switchToCPU(){
 }
 
 async function startCamera(){
+  /* 4:3 زي الأول (نفس زاوية الكاميرا) بس 960x720 بدل 640x480: الصورة كانت بتتمدّد
+     ~٢.٧ مرة على شاشة الموبايل فكانت بتبان مهزوزة/مش ناعمة. ومن غير max على
+     الـ frameRate — لو الجهاز بيقدر يجيب أكتر من ٣٠ بنسيبه يجيبها. */
   const stream = await navigator.mediaDevices.getUserMedia({
-    video: { facingMode: "user", width:{ideal:CFG.camW}, height:{ideal:CFG.camH}, frameRate:{ideal:30,max:30} },
+    video: { facingMode: "user", width:{ideal:960}, height:{ideal:720}, frameRate:{ideal:30} },
     audio: false,
   });
-  /* لو الجهاز رجّع دقة أعلى من المطلوب، بننزّلها على نفس الـ track */
   try {
     const tr = stream.getVideoTracks && stream.getVideoTracks()[0];
     const st = tr && tr.getSettings ? tr.getSettings() : null;
-    if (tr && st && st.width > 720){
+    if (st) log(`camera ${st.width}x${st.height} @${st.frameRate ? Math.round(st.frameRate) : "?"}`);
+    /* لو الجهاز رجّع دقة أصغر من المعقول، بنطلب 640x480 صريح */
+    if (tr && st && st.width && st.width < 480){
       await tr.applyConstraints({ width:{ideal:CFG.camW}, height:{ideal:CFG.camH} });
       const st2 = tr.getSettings ? tr.getSettings() : null;
-      log(`camera ${st.width}x${st.height} → ${st2 ? st2.width+"x"+st2.height : CFG.camW+"x"+CFG.camH}`);
+      if (st2) log(`camera → ${st2.width}x${st2.height} @${st2.frameRate ? Math.round(st2.frameRate) : "?"}`);
     }
   } catch(e){}
-  const v = document.createElement("video");
+  const v = document.getElementById("cam") || document.createElement("video");
   v.playsInline = true; v.muted = true; v.autoplay = true;
+  if (!v.isConnected) document.body.insertBefore(v, canvas);
+  v.style.display = "block";
   v.srcObject = stream;
   await v.play();
+  app.video = v;
+  placeVideo();
+  startCamMeter(v);
   await new Promise(res=>{
     if (v.videoWidth) return res();
     v.onloadedmetadata = ()=>res();
@@ -1007,19 +1073,18 @@ async function startCamera(){
 /* ------------------------------- drawing ------------------------------- */
 function drawVideo(){
   const v = app.video;
+  ctx2d.clearRect(0, 0, W, H);
   if (!v || !v.videoWidth){
     const g = ctx2d.createLinearGradient(0,0,0,H);
     g.addColorStop(0,"#0a1420"); g.addColorStop(.55,"#0d1a26"); g.addColorStop(1,"#05080d");
     ctx2d.fillStyle = g; ctx2d.fillRect(0,0,W,H);
     return;
   }
+  /* الفيديو نفسه مش بنرسمه هنا خلاص — هو عنصر تحت الكانفس. بس بنتأكد إن مقاسه
+     مظبوط على نفس حساب الـ cover، وبعدها بنحط الـ vignette فوقه. */
   if (frameSize.w && (frameSize.w !== view.vw || frameSize.h !== view.vh)){
     computeView(frameSize.w, frameSize.h);
   }
-  ctx2d.save();
-  ctx2d.translate(W,0); ctx2d.scale(-1,1);
-  ctx2d.drawImage(v, view.dx, view.dy, view.dw, view.dh);
-  ctx2d.restore();
   if (vigCanvas) ctx2d.drawImage(vigCanvas, 0, 0, W, H);
   else { ctx2d.fillStyle = "rgba(3,8,14,.30)"; ctx2d.fillRect(0,0,W,H); }
 }
@@ -1232,6 +1297,7 @@ const hud = {
   el: document.getElementById("hud"),
   fps: document.getElementById("h-fps"),
   frame: document.getElementById("h-frame"),
+  cam: document.getElementById("h-cam"),
   hands: document.getElementById("h-hands"),
   points: document.getElementById("h-points"),
   strings: document.getElementById("h-strings"),
@@ -1250,6 +1316,9 @@ function updateHud(now, dt){
   hud.last = now;
   hud.fps.textContent = app.fps.toFixed(1);
   hud.frame.textContent = app.dtAvg.toFixed(1) + "ms";
+  hud.cam.textContent = camStat.fps
+    ? (camStat.w ? camStat.w + "x" + camStat.h + " " : "") + camStat.fps.toFixed(0) + "fps"
+    : "--";
   hud.hands.textContent = app.handCount;
   hud.points.textContent = app.pointCount;
   hud.strings.textContent = app.strings.length;
@@ -1611,8 +1680,10 @@ async function startWithCamera(){
   } catch (err){
     app.starting = false;
     if (app.video){
+      camStat.on = false;
       for (const track of app.video.srcObject?.getTracks?.() || []) track.stop();
-      app.video.pause(); app.video.srcObject = null; app.video = null;
+      app.video.pause(); app.video.srcObject = null; app.video.style.display = "none";
+      app.video = null;
     }
     app.landmarker?.close?.(); app.landmarker = null; app.trackingOk = false;
     app.inputMode = "camera";
@@ -1682,6 +1753,16 @@ window.__airharp = {
     freq: app.strings.map(s=>+s.freq.toFixed(1)),
     names: app.strings.map(s=>noteName(s.freq)),
     ctx: app.audio ? app.audio.ctx.state : "none",
+    cam: {
+      fps: +camStat.fps.toFixed(1), w: camStat.w, h: camStat.h,
+      inDom: !!(app.video && app.video.isConnected),
+      display: app.video ? app.video.style.display : "none",
+      rect: app.video ? (()=>{ const r = app.video.getBoundingClientRect();
+        return [Math.round(r.left), Math.round(r.top), Math.round(r.width), Math.round(r.height)]; })() : null,
+      view: [Math.round(view.dx), Math.round(view.dy), Math.round(view.dw), Math.round(view.dh)],
+      frame: [frameSize.w, frameSize.h],
+      useBitmap: TRACK.useBitmap !== false,
+    },
     log: app.log.slice(0,8),
   }),
 };
