@@ -1146,10 +1146,10 @@ async function setTorch(tr, on){
     return true;
   }catch(e){ log("torch " + (on ? "on" : "off") + " n/a"); return false; }
 }
-async function tuneExposure(tr){
+async function tuneExposure(tr, v, fps0){
   let caps = null;
   try{ caps = tr.getCapabilities ? tr.getCapabilities() : null; }catch(e){}
-  if (!caps){ log("caps: none"); return; }
+  if (!caps){ log("caps: none"); return fps0; }
   camInfo.caps = caps;
   const modes = Array.isArray(caps.exposureMode) ? caps.exposureMode.join("/") : "-";
   const et = caps.exposureTime ? `${Math.round(caps.exposureTime.min)}-${Math.round(caps.exposureTime.max)}` : "-";
@@ -1160,18 +1160,23 @@ async function tuneExposure(tr){
   if (Array.isArray(caps.exposureMode) && caps.exposureMode.includes("manual") && caps.exposureTime){
     tries.push({ name:"manual min", c:{ advanced:[{ exposureMode:"manual", exposureTime: caps.exposureTime.min }] } });
   }
-  if (Array.isArray(caps.exposureMode) && caps.exposureMode.includes("continuous")){
-    tries.push({ name:"continuous", c:{ advanced:[{ exposureMode:"continuous" }] } });
-  }
   if (caps.exposureCompensation){
     tries.push({ name:"ec max", c:{ advanced:[{ exposureCompensation: caps.exposureCompensation.max }] } });
   }
+  /* كل محاولة بنقيسها: لو مش بتحسّن الفريمات بنرجّع التعريض التلقائي
+     عشان ما نسيبش الصورة غامقة من غير فايدة */
+  let best = fps0;
   for (const t of tries){
     try{
       await tr.applyConstraints(t.c);
-      log("exp " + t.name + " ok");
+      await new Promise(r=>setTimeout(r, 350));
+      const f = await measureCamFps(v, 700);
+      log(`exp ${t.name} → ${Math.round(f)}fps`);
+      if (f >= 24 || f > best + 5){ best = Math.max(best, f); return best; }
+      try{ await tr.applyConstraints({ advanced:[{ exposureMode:"continuous" }] }); }catch(e){}
     }catch(e){ log("exp " + t.name + " n/a"); }
   }
+  return best;
 }
 /* تفتيح طبقة الفيديو نفسها في الضلمة — مش بيزود الفريمات، بس بيخلي الصورة تبان */
 function applyLowLightLook(v, lum){
@@ -1226,7 +1231,8 @@ async function startCamera(){
 
   /* لو الفريمات واطية: نشوف إمكانيات التعريض والفلاش، وبعدين الاختبار الحاسم */
   if (fps < 22){
-    await tuneExposure(opened.tr);
+    const tuned = await tuneExposure(opened.tr, v, fps);
+    if (tuned > fps) fps = tuned;
     if (camInfo.caps && camInfo.caps.torch && camStat.lum >= 0 && camStat.lum < 0.2) await setTorch(opened.tr, true);
     const d = await diagLowRes(v);
     if (d){
@@ -1247,6 +1253,10 @@ async function startCamera(){
   }
   camInfo.fps = fps;
   if (fps < 22) applyLowLightLook(v, camStat.lum);
+  /* لو الفريمات واطية والإضاءة واطية: نقول له بصراحة إن السبب النور */
+  if (fps < 20 && camStat.lum >= 0 && camStat.lum < 0.22){
+    setTimeout(()=> showHint("الضوء واطي · الكاميرا بتنزل لـ " + Math.round(fps) + " فريم لوحدها. نوّر المكان شوية وهترجع 30", 12000), 11500);
+  }
 
   await new Promise(res=>{
     if (v.videoWidth) return res();
